@@ -28,15 +28,10 @@ set(LUA_SOURCES
         ${LUA_SRC_DIR}/lzio.c
         ${LUA_SRC_DIR}/lauxlib.c
         ${LUA_SRC_DIR}/lbaselib.c
-        ${LUA_SRC_DIR}/lcorolib.c
-        ${LUA_SRC_DIR}/ldblib.c
-        ${LUA_SRC_DIR}/liolib.c
         ${LUA_SRC_DIR}/lmathlib.c
-        ${LUA_SRC_DIR}/loslib.c
         ${LUA_SRC_DIR}/lstrlib.c
         ${LUA_SRC_DIR}/ltablib.c
         ${LUA_SRC_DIR}/lutf8lib.c
-        ${LUA_SRC_DIR}/linit.c
 )
 
 set(ZLIB_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../zlib")
@@ -61,21 +56,19 @@ set(ZLIB_SOURCES
 set(MONITOR_SOURCES
         src/main.c
         src/startup.c
-        src/lua_runtime.c
-        src/lua_runtime.h
-        src/parser.c
-        src/parser.h
         src/record_writer.c
         src/record_writer.h
-        src/lua_field.c
-        src/lua_field.h
+        src/epoch_monitor.cpp
+        src/epoch_monitor.h
+        src/epoch_mapping.c
+        src/lua_config.cpp
+        src/config.hpp
+        src/native_engine.h
+        src/edges.inc
         src/dynlink.h
         src/pkeys.h
         mmheap/mmheap.c
         mmheap/mmheap.h
-        ../kmodule/tables/dynamic_params_table.c
-        ../kmodule/tables/events_table.c
-        ../kmodule/tables/flags_table.c
         ../include/tsc.h
         ../include/common.h
         ../include/events.h
@@ -98,13 +91,16 @@ configure_file(script_x86-64.ld script_x86-64.ld COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/../include/config.h.in 
                 ${CMAKE_CURRENT_SOURCE_DIR}/src/config.h)
 
-set(NODROP_COMMON_FLAGS "-Wall -fno-stack-protector -fPIE --static-pie -nostartfiles -specs=musl.specs")
+set(NODROP_COMMON_FLAGS "-Wall -DHAVE_UNISTD_H -fno-stack-protector -fPIE --static-pie -nostartfiles -specs=musl.specs")
 set(NODROP_DEBUG_FLAGS "-ggdb -Og -DDEBUG")
 set(NODROP_RELEASE_FLAGS "-Os -DNODEBUG -fno-strict-aliasing")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${NODROP_COMMON_FLAGS}")
 set(CMAKE_C_FLAGS_DEBUG "${NODROP_DEBUG_FLAGS}")
 set(CMAKE_C_FLAGS_RELEASE "${NODROP_RELEASE_FLAGS}")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++20 -Wall -Wextra -fno-exceptions -fno-rtti -fno-stack-protector -fPIE")
+set(CMAKE_CXX_FLAGS_DEBUG "-ggdb -Og -DDEBUG")
+set(CMAKE_CXX_FLAGS_RELEASE "-Os -DNODEBUG")
 
 set(LINKER_SCRIPT "script_x86-64.ld")
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -T ${LINKER_SCRIPT}")
@@ -118,6 +114,7 @@ include_directories(
 )
 
 add_executable(${MONITOR} ${MONITOR_SOURCES})
+set_target_properties(${MONITOR} PROPERTIES LINKER_LANGUAGE C)
 add_custom_command(TARGET ${MONITOR} POST_BUILD
         COMMAND strip -R .symtab ${MONITOR} -o ${MONITOR}
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different monitor "${CMAKE_CURRENT_BINARY_DIR}"

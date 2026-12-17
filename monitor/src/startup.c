@@ -59,6 +59,26 @@ __asm__(
         ".global " START " \n"
 START ": \n"
 "	xor %rbp,%rbp \n"
+"	mov (%rsp),%rax \n"
+"	test %rax,%rax \n"
+"	jle 1f \n"
+"	mov (%rsp,%rax,8),%r8 \n"
+"	mov 4(%r8),%r9d \n"
+"	test %r9d,%r9d \n"
+"	jle 1f \n"
+"	cmp $15,%r9d \n"
+"	ja 1f \n"
+"	xor %ecx,%ecx \n"
+"	rdpkru \n"
+"	lea (%r9d,%r9d,1),%ecx \n"
+"	mov $3,%edx \n"
+"	shl %cl,%edx \n"
+"	not %edx \n"
+"	and %edx,%eax \n"
+"	xor %ecx,%ecx \n"
+"	xor %edx,%edx \n"
+"	wrpkru \n"
+"1: \n"
 "	mov %rsp,%rdi \n"
 ".weak _DYNAMIC \n"
 ".hidden _DYNAMIC \n"
@@ -78,13 +98,38 @@ nod_restore_context(struct nod_stack_info *p) {
         // last_solved = p->buffer_info->n_solved_evts;
         syscall(p->syscall_nr, p->exit_code);
     } else {
+        _Static_assert(offsetof(struct nod_stack_info, pkey) == 4, "pkey offset");
+        int restore_fd = p->ioctl_fd;
 #ifdef NOD_PKEY_SUPPORT
-        if (likely(p->pkey != -1)) pkey_set(p->pkey, PKEY_DISABLE_WRITE);
+        int pkey = p->pkey;
+        if (likely(pkey > 0 && pkey <= 15)) {
+            unsigned int pkru;
+            unsigned int mask = 3u << (2 * pkey);
+            unsigned int rights = (unsigned int)PKEY_DISABLE_WRITE << (2 * pkey);
+            __asm__ volatile(
+                "xor %%ecx, %%ecx\n\t"
+                "rdpkru\n\t"
+                "and %1, %%eax\n\t"
+                "or %2, %%eax\n\t"
+                "xor %%ecx, %%ecx\n\t"
+                "xor %%edx, %%edx\n\t"
+                "wrpkru\n\t"
+                "mov %3, %%rax\n\t"
+                "mov %4, %%rdi\n\t"
+                "mov %5, %%rsi\n\t"
+                "mov %6, %%rdx\n\t"
+                "syscall\n\t"
+                : "=&a"(pkru)
+                : "r"(~mask), "r"(rights),
+                  "i"((long)SYS_ioctl),
+                  "r"((long)restore_fd),
+                  "r"((unsigned long)NOD_IOCTL_RESTORE_CONTEXT),
+                  "r"((unsigned long)p)
+                : "rcx", "rdx", "rdi", "rsi", "r11", "memory");
+            NOREACH
+        }
 #endif
-        // end = read_time();
-        // printf("\n-%llu-%llu-\n", end - start, p->buffer_info->n_solved_evts - last_solved);
-        // last_solved = p->buffer_info->n_solved_evts;
-        ioctl(p->ioctl_fd, NOD_IOCTL_RESTORE_CONTEXT, p);
+        ioctl(restore_fd, NOD_IOCTL_RESTORE_CONTEXT, p);
     }
     NOREACH
 }
@@ -102,7 +147,7 @@ nod_initialize(struct nod_stack_info *p) {
             ASSERT_EXIT(likely(pkey_mprotect(&__bdata, (unsigned long) &__edata - (unsigned long) &__bdata,
                                              PROT_READ | PROT_WRITE, p->pkey) != -1),
                         "pkey_mprotect for data segenemtn failed",);
-            ASSERT_EXIT(likely(pkey_mprotect(p->stack_start, p->stack_end - p->stack_start,
+            ASSERT_EXIT(likely(pkey_mprotect((void *)p->stack_start, p->stack_end - p->stack_start,
                                              PROT_READ | PROT_WRITE, p->pkey) != -1),
                         "pkey_mprotect for stack segment failed",);
         }

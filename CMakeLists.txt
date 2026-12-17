@@ -19,7 +19,7 @@ endif()
 
 cmake_minimum_required(VERSION 3.0.0 FATAL_ERROR)
 
-project("NoDrop")
+project("NoDrop" LANGUAGES C CXX)
 
 option(PKEY_SUPPORT "Using Intel Memory Protection Key to protect consumer's memory" ON)
 

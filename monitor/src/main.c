@@ -1,166 +1,59 @@
-#include <stdio.h>
-#include <unistd.h>
-#include <inttypes.h>
-#include <sys/time.h>
+#include <errno.h>
 #include <sys/syscall.h>
-#include <sys/stat.h>
-
-#include "config.h"
-
+#include <unistd.h>
 #include "common.h"
-#include "lua_runtime.h"
+#include "ioctl.h"
 #include "record_writer.h"
+#include "epoch_monitor.h"
 
+_Static_assert(sizeof(struct nod_event_hdr) == 28, "NoDrop native frame");
 
-static struct timeval tv;
-static unsigned int tid;
+void nod_monitor_init(int argc, char **argv, char **env) {
+    const struct nod_stack_info *stack = (const void *)argv[argc - 1];
+    unsigned tid = syscall(SYS_gettid);
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    set_record_path(tv, tid);
+    ptcpr_live_init(tid, syscall(SYS_getpid), stack->pkey);
+}
 
-struct record_writer rw = {
-    .mode = -1,
-};
-
-static const char *__print_format[PT_UINT64 + 1][PF_OCT + 1] = {
-    [PT_NONE] = {"", "", "", "", ""},                                         /*empty*/
-    [PT_INT8] = {"", "%" PRId8, "0x%" PRIx8, "%010" PRId8, "0%" PRIo8},       /*PT_INT8*/
-    [PT_INT16] = {"", "%" PRId16, "0x%" PRIx16, "%010" PRId16, "0%" PRIo16},  /*PT_INT16*/
-    [PT_INT32] = {"", "%" PRId32, "0x%" PRIx32, "%010" PRId32, "0%" PRIo32},  /*PT_INT32*/
-    [PT_INT64] = {"", "%" PRId64, "0x%" PRIx64, "%010" PRId64, "0%" PRIo64},  /*PT_INT64*/
-    [PT_UINT8] = {"", "%" PRIu8, "0x%" PRIx8, "%010" PRId8, "0%" PRIo8},      /*PT_UINT8*/
-    [PT_UINT16] = {"", "%" PRIu16, "0x%" PRIx16, "%010" PRIu16, "0%" PRIo16}, /*PT_UINT16*/
-    [PT_UINT32] = {"", "%" PRIu32, "0x%" PRIx32, "%010" PRIu32, "0%" PRIo32}, /*PT_UINT32*/
-    [PT_UINT64] = {"", "%" PRIu64, "0x%" PRIx64, "%010" PRIu64, "0%" PRIo64}  /*PT_UINT64*/
-};
-
-
-static int _parse(FILE *out, struct nod_event_hdr *hdr, char *buffer, void *__data)
-{
-    size_t i;
-    const struct nod_event_info *info;
-    const struct nod_param_info *param;
-    uint16_t *args;
-    char *data;
-
-    if (hdr->type < 0 || hdr->type >= NODE_EVENT_MAX)
+int nod_monitor_main(char *buffer, struct nod_buffer_info *info, struct nod_lua_state *state,
+                     int record_flag, int is_last) {
+    struct record_writer rw = {.mode = -1};
+    new_record_writer(&rw, record_flag);
+    const int reducing = record_flag == NOD_RECORD_MODE_START;
+    if ((reducing && !rw.file) || (record_flag == NOD_RECORD_MODE_COMPRESS && !rw.gzfile))
         return -1;
-
-    info = &g_event_info[hdr->type];
-    args = (uint16_t *)buffer;
-    data = (char *)(args + info->nparams);
-
-    fprintf(out, "%lu %u (%u): %s(", hdr->ts, hdr->tid, hdr->cpuid, info->name);
-
-    for (i = 0; i < info->nparams; ++i)
-    {
-        param = &info->params[i];
-        if (i > 0)
-            fprintf(out, ", ");
-        fprintf(out, "%s=", param->name);
-        switch (param->type)
-        {
-        case PT_CHARBUF:
-        case PT_FSPATH:
-        case PT_FSRELPATH:
-        case PT_BYTEBUF:
-            fwrite(data, args[i], 1, out);
-            break;
-
-        case PT_FLAGS8:
-        case PT_UINT8:
-        case PT_SIGTYPE:
-            fprintf(out, __print_format[PT_UINT8][param->fmt], *(uint8_t *)data);
-            break;
-
-        case PT_FLAGS16:
-        case PT_UINT16:
-        case PT_SYSCALLID:
-            fprintf(out, __print_format[PT_UINT16][param->fmt], *(uint16_t *)data);
-            break;
-
-        case PT_FLAGS32:
-        case PT_UINT32:
-        case PT_MODE:
-        case PT_UID:
-        case PT_GID:
-        case PT_SIGSET:
-            fprintf(out, __print_format[PT_UINT32][param->fmt], *(uint32_t *)data);
-            break;
-
-        case PT_RELTIME:
-        case PT_ABSTIME:
-        case PT_UINT64:
-            fprintf(out, __print_format[PT_UINT64][param->fmt], *(uint64_t *)data);
-            break;
-
-        case PT_INT8:
-            fprintf(out, __print_format[PT_INT8][param->fmt], *(int8_t *)data);
-            break;
-
-        case PT_INT16:
-            fprintf(out, __print_format[PT_INT16][param->fmt], *(int16_t *)data);
-            break;
-
-        case PT_INT32:
-            fprintf(out, __print_format[PT_INT32][param->fmt], *(int32_t *)data);
-            break;
-
-        case PT_INT64:
-        case PT_ERRNO:
-        case PT_FD:
-        case PT_PID:
-            fprintf(out, __print_format[PT_INT64][param->fmt], *(int64_t *)data);
-            break;
-
-        default:
-            fprintf(out, "<unknown>");
+    int error = reducing ? ptcpr_live_sync_lua(state->lua_path, state->lua_mtime, rw.file) : 0;
+    if (error)
+        goto done;
+    char *ptr = buffer, *buffer_end = buffer + info->tail;
+    while (ptr < buffer_end) {
+        const struct nod_event_hdr *hdr = (const void *)ptr;
+        size_t left = buffer_end - ptr;
+        if (left < sizeof(*hdr) || hdr->len < sizeof(*hdr) || hdr->len > left) {
+            error = EINVAL;
             break;
         }
-
-        // move to the next argument
-        data += args[i];
-    }
-    fprintf(out, ")\n");
-    return 0;
-}
-
-void nod_monitor_init(int argc, char *argv[], char *env[])
-{
-    gettimeofday(&tv, NULL);
-    tid = (unsigned int)syscall(SYS_gettid);
-    set_record_path(tv, tid);
-    set_log_path(tv, tid);
-    lua_runtime_init();
-}
-
-int nod_monitor_main(char *buffer, struct nod_buffer_info *buffer_info, struct nod_lua_state *global_state, int record_flag, int is_last)
-{
-    lua_run_script(global_state);
-
-    char *ptr, *buffer_end;
-    struct nod_event_hdr *hdr;
-    struct lua_event evt;
-    new_record_writer(&rw, record_flag);
-    ptr = buffer;
-    buffer_end = ptr + buffer_info->tail;
-    while (ptr < buffer_end)
-    {
-        hdr = (struct nod_event_hdr *)ptr;
-
-        if (hdr->len < sizeof(*hdr) ||
-            (char *)hdr + hdr->len > buffer_end)
-            break;
-
-        buffer_info->n_solved_evts++;
-        evt.raw = hdr;
-        lua_on_event(&evt);
-        write_record_writer(&rw, ptr);
+        if (reducing) {
+            error = ptcpr_live_consume(ptr, hdr->len, rw.file);
+            if (error)
+                break;
+        } else {
+            write_record_writer(&rw, ptr);
+        }
+        info->n_solved_evts++;
         ptr += hdr->len;
     }
-
-    if (is_last)
-        lua_on_capture_end();
-
+    if (reducing && !error)
+        error = ptcpr_live_finish(rw.file, is_last);
+done:
     close_record_writer(&rw);
-    buffer_info->nevents = buffer_info->tail = 0;
-
+    if (error) {
+        errno = error;
+        perror("EpochCPR");
+        return -1;
+    }
+    info->nevents = info->tail = 0;
     return 0;
 }
